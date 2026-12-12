@@ -1,5 +1,8 @@
 # OVRServer retention report
 
+
+<a href="https://www.buymeacoffee.com/mrcrafty"><img src="https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=🍺&slug=mrcrafty&button_colour=4fd64c&font_colour=000000&font_family=Lato&outline_colour=000000&coffee_colour=FFDD00" alt="Buy me a coffee" /></a>
+
 **Status:** active, see [STATUS.json](STATUS.json) for the current state, the reason and the history.
 
 A bug report against Meta Horizon PC, runtime 208.0.0.84.535, revision 70b5b1dfe187: `OVRServer_x64.exe` keeps gigabytes of private memory after the Meta Link window closes, and `OVRService` restarts the process within seconds of any exit, so a normal user cannot close the VR runtime at all.
@@ -75,3 +78,8 @@ Anyone may withdraw this report by setting the status to `deprecated`, one comma
 ## Scope
 
 Measured on one hybrid laptop with an external GPU, which is incidental. The defect is process lifetime plus process-private memory, so it is expected on integrated, discrete and hybrid graphics alike.
+
+
+## Support
+
+<a href="https://www.buymeacoffee.com/mrcrafty"><img src="https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=🍺&slug=mrcrafty&button_colour=4fd64c&font_colour=000000&font_family=Lato&outline_colour=000000&coffee_colour=FFDD00" alt="Buy me a coffee" /></a>
