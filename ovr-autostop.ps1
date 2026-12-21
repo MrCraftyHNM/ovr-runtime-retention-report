@@ -20,6 +20,31 @@ function Write-Log([string]$msg) {
   Add-Content -Path $LogPath -Value $line -Encoding UTF8
 }
 
+# Single-instance guard for the long-running watcher.
+# Task Scheduler MultipleInstances=IgnoreNew protects only scheduled launches;
+# it cannot stop duplicate manual/elevated/script launches of this file.
+# Keep the mutex object rooted for the process lifetime.
+$script:OvrWatcherMutexName = 'Global\MrCraftyHNM.OVR-AutoStop.Watcher'
+$script:OvrWatcherMutexCreatedNew = $false
+$script:OvrWatcherMutexAcquired = $false
+try {
+  $script:OvrWatcherMutex = New-Object System.Threading.Mutex($false, $script:OvrWatcherMutexName, [ref]$script:OvrWatcherMutexCreatedNew)
+  try {
+    $script:OvrWatcherMutexAcquired = $script:OvrWatcherMutex.WaitOne(0)
+  } catch [System.Threading.AbandonedMutexException] {
+    $script:OvrWatcherMutexAcquired = $true
+    Write-Log ("SINGLETON-RECOVERED abandoned mutex owned by a dead watcher; recovered name={0}" -f $script:OvrWatcherMutexName)
+  }
+} catch {
+  Write-Log ("SINGLETON-FAIL mutex acquisition failed name={0} error={1}" -f $script:OvrWatcherMutexName, $_.Exception.Message)
+  return
+}
+if (-not $script:OvrWatcherMutexAcquired) {
+  Write-Log ("SINGLETON-SKIP another watcher instance already owns mutex name={0} createdNew={1}" -f $script:OvrWatcherMutexName, $script:OvrWatcherMutexCreatedNew)
+  return
+}
+Write-Log ("SINGLETON-ACQUIRED mutex name={0} createdNew={1}" -f $script:OvrWatcherMutexName, $script:OvrWatcherMutexCreatedNew)
+
 function Get-OculusLogDir {
   $cands = @()
   if ($env:LOCALAPPDATA) { $cands += (Join-Path $env:LOCALAPPDATA 'Oculus') }
