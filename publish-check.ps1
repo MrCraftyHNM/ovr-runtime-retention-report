@@ -14,6 +14,7 @@ $publish = @(
   (Join-Path $Root 'reproduce-sample.ps1'),
   (Join-Path $Root 'evidence\stop-records.txt'),
   $StampPath
+  (Join-Path $PSScriptRoot 'STATUS.json')
 )
 
 $patterns = [ordered]@{

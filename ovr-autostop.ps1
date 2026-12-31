@@ -8,7 +8,10 @@
   [int]$PartialMaxAttempts = 2,
   [string]$LogPath     = (Join-Path $PSScriptRoot 'logs\ovr-autostop.log'),
   [switch]$Once,
-  [switch]$DryRun
+  [switch]$DryRun,
+  [int]$SpawnWindowSeconds = 30,
+  [int]$SpawnCapPerWindow  = 3,
+  [switch]$ResetSpawnHold
 )
 $ErrorActionPreference = 'Continue'
 $clientName = [System.IO.Path]::GetFileNameWithoutExtension($ClientExe)
@@ -44,6 +47,137 @@ if (-not $script:OvrWatcherMutexAcquired) {
   return
 }
 Write-Log ("SINGLETON-ACQUIRED mutex name={0} createdNew={1}" -f $script:OvrWatcherMutexName, $script:OvrWatcherMutexCreatedNew)
+
+# --- SPAWN-GUARD-BEGIN (v224 req2-6) ---
+# req6 respectively: alias->roots pointer, token->manifest config,
+# condition->explicit, unresolved->named UNRESOLVED (v208 definitions).
+# Spawn cap/window are UNRESOLVED calibration defaults (30s matches
+# $PartialRetrySeconds and exceeds the 2-4s respawn period; cap 3 has no
+# measured anchor on disk). Every emitted line states calibration=UNRESOLVED.
+$script:SpawnWindowSeconds = $SpawnWindowSeconds
+$script:SpawnCapPerWindow  = $SpawnCapPerWindow
+$script:SpawnHeld = $false
+$script:SpawnHoldLogged = $false
+$script:SpawnEvents = @{}
+$script:OpenRecords = @{}
+if ($ResetSpawnHold) {
+  Write-Log 'SPAWN-HOLD-RESET operator cleared budget hold via -ResetSpawnHold'
+}
+
+function Get-AdapterSnapshot {
+  # Multi-PID per-adapter split with parents; failures emit named UNRESOLVED,
+  # never a silent 0 or Absent (req5).
+  $patterns = @('OVRServer_x64','OVRRedir','OVRServiceLauncher','Client','AMD*','Quill*')
+  $rows = @(); $counts = @{}; $errors = @()
+  foreach ($p in $patterns) { $counts[$p.TrimEnd('*')] = 0 }
+  $parentMap = @{}
+  try {
+    $allProc = @(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId, ParentProcessId, Name)
+    foreach ($cp in $allProc) { if ($cp.ProcessId -ne $null) { $parentMap[[int]$cp.ProcessId] = $(if ($cp.ParentProcessId -ne $null) { [int]$cp.ParentProcessId } else { -1 }) } }
+  } catch {
+    $errors += 'UNRESOLVED:PARENT_ENUM'
+    Write-Log ("ADAPTER-ENUM-FAIL reason={0} unresolved=UNRESOLVED:PARENT_ENUM" -f $_.Exception.Message)
+  }
+  try {
+    foreach ($pat in $patterns) {
+      $group = $pat.TrimEnd('*')
+      $found = @(Get-Process -Name $pat -ErrorAction Stop)
+      $counts[$group] = $found.Count
+      foreach ($pr in $found) {
+        $rows += [pscustomobject]@{
+          Adapter = $group; ProcId = [int]$pr.Id
+          ParentPid = $(if ($parentMap.ContainsKey([int]$pr.Id)) { $parentMap[[int]$pr.Id] } else { -1 })
+          Name = $pr.ProcessName
+        }
+      }
+    }
+  } catch {
+    $errors += 'UNRESOLVED:ADAPTER_ENUM'
+    Write-Log ("ADAPTER-ENUM-FAIL reason={0} unresolved=UNRESOLVED:ADAPTER_ENUM" -f $_.Exception.Message)
+  }
+  [pscustomobject]@{ Rows = $rows; Counts = $counts; Errors = $errors }
+}
+
+function Write-CloseIntent([string]$adapter, [int]$procId, [string]$reason) {
+  # req3: force-kill path writes close-intent before kill.
+  Write-Log ("CLOSE-INTENT adapter={0} pid={1} reason={2} pending=true" -f $adapter, $procId, $reason)
+}
+
+function Write-CloseRecord([string]$adapter, [int]$procId, [bool]$gone, [string]$reason) {
+  $key = '{0}:{1}' -f $adapter, $procId
+  if ($script:OpenRecords.ContainsKey($key)) { $script:OpenRecords.Remove($key) }
+  if ($gone) {
+    Write-Log ("CLOSE-RECORD adapter={0} pid={1} reason={2} gone=true" -f $adapter, $procId, $reason)
+  } else {
+    Write-Log ("CLOSE-UNRESOLVED adapter={0} pid={1} reason={2} gone=false unresolved=UNRESOLVED:CLOSE_NOT_CONFIRMED" -f $adapter, $procId, $reason)
+  }
+}
+
+function Test-SpawnBudget([string]$adapter, [string]$trigger, [int]$procId) {
+  # req2: cap OVR/Client/AMD/Quill instance opens per window;
+  # exceed = stop respawn, log literal event anchor, hold.
+  $now = Get-Date
+  $cutoff = $now.AddSeconds(-$script:SpawnWindowSeconds)
+  if (-not $script:SpawnEvents.ContainsKey($adapter)) {
+    $script:SpawnEvents[$adapter] = New-Object 'System.Collections.Generic.List[datetime]'
+  }
+  $q = $script:SpawnEvents[$adapter]
+  while ($q.Count -gt 0 -and $q[0] -lt $cutoff) { $q.RemoveAt(0) }
+  $q.Add($now)
+  $script:OpenRecords['{0}:{1}' -f $adapter, $procId] = $now
+  $cnt = $q.Count
+  if ($cnt -gt $script:SpawnCapPerWindow) {
+    $anchor = ('SPAWN-BUDGET-EXCEEDED trigger={0} adapter={1} pid={2} count={3} window={4}s cap={5} calibration=UNRESOLVED' -f $trigger, $adapter, $procId, $cnt, $script:SpawnWindowSeconds, $script:SpawnCapPerWindow)
+    Write-Log $anchor
+    Write-Log ("SPAWN-HOLD reason=budget-exceeded anchor={0}" -f $anchor)
+    $script:SpawnHeld = $true
+    return $false
+  }
+  Write-Log ("SPAWN-OPEN trigger={0} adapter={1} pid={2} countInWindow={3} window={4}s cap={5} calibration=UNRESOLVED" -f $trigger, $adapter, $procId, $cnt, $script:SpawnWindowSeconds, $script:SpawnCapPerWindow)
+  return $true
+}
+
+function Write-CoPresence([string]$trigger) {
+  # req4: log driver enumeration state + watcher state at each OVR/Quill start;
+  # no silent co-presence (req5: failures never 0/Absent silently).
+  $snap = Get-AdapterSnapshot
+  $drv = 'UNRESOLVED:DRIVER_NONE'; $drvState = 'failed'
+  try {
+    $vcs = @(Get-CimInstance Win32_VideoController -ErrorAction Stop)
+    if ($vcs.Count -gt 0) {
+      $drv = (($vcs | ForEach-Object { '{0}={1}/{2}' -f $_.Name, $_.DriverVersion, $_.Status }) -join ';')
+      $drvState = 'enumerated'
+    }
+  } catch {
+    Write-Log ("CO-PRESENCE-DRIVER-FAIL reason={0} unresolved=UNRESOLVED:DRIVER_ENUM" -f $_.Exception.Message)
+  }
+  $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+  $svcState = if ($svc) { [string]$svc.Status } else { 'UNRESOLVED:SERVICE_ENUM' }
+  $watcherState = if ($script:OvrWatcherMutexAcquired) { 'owner' } else { 'UNRESOLVED:MUTEX_NOT_OWNED' }
+  $counts = (($snap.Counts.GetEnumerator() | Sort-Object Key | ForEach-Object { '{0}={1}' -f $_.Key, $_.Value }) -join ',')
+  $errs = if ($snap.Errors.Count -gt 0) { $snap.Errors -join ',' } else { 'none' }
+  Write-Log ("CO-PRESENCE trigger={0} driverEnum={1} driver={2} svc={3} watcher={4} adapterCounts={5} errors={6} hold={7} calibration=UNRESOLVED" -f $trigger, $drvState, $drv, $svcState, $watcherState, $counts, $errs, $script:SpawnHeld)
+  foreach ($r in $snap.Rows) {
+    if ($r.Adapter -in @('OVRServer_x64','Client','AMD','Quill')) {
+      [void](Test-SpawnBudget $r.Adapter $trigger $r.ProcId)
+    }
+  }
+}
+
+function Write-OpenCloseAudit {
+  # req3: every open gets a close record or a named UNRESOLVED.
+  if ($script:OpenRecords.Count -eq 0) { return }
+  foreach ($k in @($script:OpenRecords.Keys)) {
+    $parts = $k -split ':', 2
+    $adapter = $parts[0]; $procId = [int]$parts[1]
+    if (Get-Process -Id $procId -ErrorAction SilentlyContinue) {
+      Write-Log ("OPEN-UNRESOLVED adapter={0} pid={1} unresolved=UNRESOLVED:CLOSE_NOT_CONFIRMED" -f $adapter, $procId)
+    } else {
+      Write-CloseRecord $adapter $procId $true 'audit-exited'
+    }
+  }
+}
+# --- SPAWN-GUARD-END ---
 
 function Get-OculusLogDir {
   $cands = @()
@@ -88,10 +222,12 @@ function Kill-Lingering {
   $killed = @()
   foreach ($n in 'OVRServer_x64','OVRRedir','OVRServiceLauncher') {
     foreach ($pr in @(Get-Process -Name $n -ErrorAction SilentlyContinue)) {
+      Write-CloseIntent $n ([int]$pr.Id) 'partial-retry-kill'
       Stop-Process -Id $pr.Id -Force -ErrorAction SilentlyContinue
       Start-Sleep -Milliseconds 300
       $gone = -not (Get-Process -Id $pr.Id -ErrorAction SilentlyContinue)
       Write-Log ("LINGER-KILL name={0} pid={1} gone={2}" -f $n, $pr.Id, $gone)
+      Write-CloseRecord $n ([int]$pr.Id) $gone 'partial-retry-kill'
       $killed += $n
     }
   }
@@ -146,6 +282,7 @@ function Stop-Runtime([string]$reason) {
   Write-Log ("STOP-REQUEST reason={0} pid={1} wsMB={2} privMB={3} gpuMB={4} svc={5} overThreshold={6}" -f $reason, $snap.Pid, $snap.WsMB, $snap.PrivateMB, $snap.GpuMB, $snap.Service, $snap.Over)
   if ($snap.Over) { Write-Log ("WARN retained working set {0}MB exceeds {1}MB threshold" -f $snap.WsMB, $ThresholdMB) }
   if ($snap.Service -ne 'Running') { Write-Log 'SKIP service not running'; return 'SKIP' }
+  if ($script:SpawnHeld) { Write-Log 'SPAWN-HOLD stop suppressed while budget hold active'; return 'SKIP' }
   if ($DryRun) { Write-Log 'DRYRUN would Stop-Service '; return 'DRYRUN' }
   $mode = 'graceful'
   $respawn = 'no'
@@ -164,10 +301,12 @@ function Stop-Runtime([string]$reason) {
     Write-Log ("FORCE-STEP reason=stop-timeout pid={0} svc={1}" -f $(if ($srvNow) { $srvNow.Id } else { '-' }), $(if ($svcNow) { [string]$svcNow.Status } else { 'Absent' }))
     foreach ($n in 'OVRServer_x64','OVRRedir') {
       foreach ($pr in @(Get-Process -Name $n -ErrorAction SilentlyContinue)) {
+        Write-CloseIntent $n ([int]$pr.Id) 'stop-timeout-force-kill'
         Stop-Process -Id $pr.Id -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 300
         $gone = -not (Get-Process -Id $pr.Id -ErrorAction SilentlyContinue)
         Write-Log ("FORCE-KILL name={0} pid={1} gone={2}" -f $n, $pr.Id, $gone)
+        Write-CloseRecord $n ([int]$pr.Id) $gone 'stop-timeout-force-kill'
       }
     }
     $deadline2 = (Get-Date).AddSeconds(10)
@@ -182,7 +321,10 @@ function Stop-Runtime([string]$reason) {
   while ((Get-Date) -lt $settle) {
     $s = Get-Process -Name 'OVRServer_x64' -ErrorAction SilentlyContinue
     $v = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-    if ($s -and $snap.Pid -and $s.Id -ne $snap.Pid) { $respawn = 'yes'; $respawnPid = $s.Id; break }
+    if ($s -and $snap.Pid -and $s.Id -ne $snap.Pid) {
+      $respawn = 'yes'; $respawnPid = $s.Id
+      if (-not (Test-SpawnBudget 'OVRServer_x64' 'respawn-observed' ([int]$s.Id))) { break }
+    }
     if (-not $s -and (-not $v -or $v.Status -ne 'Running')) { $stable++; if ($stable -ge 3) { break } } else { $stable = 0 }
     Start-Sleep -Milliseconds 500
   }
@@ -211,6 +353,8 @@ function Start-Runtime([string]$reason) {
   $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
   if (-not $svc) { Write-Log 'START-SKIP service absent'; return }
   if ($svc.Status -eq 'Running') { Write-Log 'START-SKIP already running'; return }
+  if ($script:SpawnHeld) { Write-Log 'SPAWN-HOLD start suppressed while budget hold active'; return }
+  Write-CoPresence 'OVR-Quill-start'
   Write-Log ("START-REQUEST reason={0} priorState={1}" -f $reason, $svc.Status)
   if ($DryRun) { Write-Log 'DRYRUN would Set-Service Manual + Start-Service'; return }
   Set-Service -Name $ServiceName -StartupType Manual -ErrorAction SilentlyContinue
@@ -226,6 +370,8 @@ Write-Log ("WATCHER-START client={0} present={1} poll={2}s threshold={3}MB dryru
 
 if ($Once) {
   Write-Log ("ONCE snapshot: " + ((Get-RuntimeSnap) | ConvertTo-Json -Compress))
+  Write-CoPresence 'once-snapshot'
+  Write-OpenCloseAudit
   if (-not $wasRunning -and (Get-RuntimeSnap).Service -eq 'Running') { Stop-Runtime 'once-client-absent' }
   Write-Log 'ONCE done'
   return
@@ -238,8 +384,17 @@ $seenClient = $false
 while ($true) {
   Start-Sleep -Seconds $PollSeconds
   $now = [bool](Get-Process -Name $clientName -ErrorAction SilentlyContinue)
+  if ($script:SpawnHeld) {
+    if ($now -and -not $wasRunning) { Write-CoPresence 'OVR-Quill-start-hold' }
+    if (-not $script:SpawnHoldLogged) {
+      Write-Log 'SPAWN-HOLD-ACTIVE respawn suppressed; awaiting operator calibration or -ResetSpawnHold'
+      $script:SpawnHoldLogged = $true
+    }
+    $wasRunning = $now
+    continue
+  }
   if ($now) {
-    if (-not $wasRunning) { Start-Runtime 'client-launched' }
+    if (-not $wasRunning) { Write-CoPresence 'OVR-Quill-start'; Start-Runtime 'client-launched' }
     if ($pending) { Write-Log ("RETRY-CANCELLED reason=client-relaunched attempts={0}" -f $pending.Attempt); $pending = $null }
     $seenClient = $true
     $absentPolls = 0
