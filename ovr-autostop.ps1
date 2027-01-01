@@ -10,7 +10,7 @@
   [switch]$Once,
   [switch]$DryRun,
   [int]$SpawnWindowSeconds = 30,
-  [int]$SpawnCapPerWindow  = 3,
+  [int]$SpawnCapPerWindow  = 10,
   [switch]$ResetSpawnHold
 )
 $ErrorActionPreference = 'Continue'
