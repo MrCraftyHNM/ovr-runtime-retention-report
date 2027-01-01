@@ -179,6 +179,44 @@ function Write-OpenCloseAudit {
 }
 # --- SPAWN-GUARD-END ---
 
+# --- SIGNAL-RESET-BEGIN (v255: contained signal-file chunk, own unit) ---
+# One-shot signal file polled once per watcher cycle. Clears $script:SpawnHeld
+# only. Singleton mutex, SpawnEvents counter, Stop-Runtime, Start-Runtime and
+# retry logic are untouched. Any failure logs SIGNAL-FAIL and leaves hold unchanged.
+$script:OvrSignalPath = if ($env:OVR_SPAWN_HOLD_SIGNAL) { $env:OVR_SPAWN_HOLD_SIGNAL } else { Join-Path $PSScriptRoot 'logs\spawn-hold-clear.signal' }
+$script:OvrSignalToken = 'CLEAR-SPAWN-HOLD'
+
+function Invoke-SpawnHoldSignal {
+  # Fail-alone isolated unit: catch everything, never rethrow.
+  try {
+    $p = $script:OvrSignalPath
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return }
+    $raw = ''
+    try {
+      $raw = [System.IO.File]::ReadAllText($p)
+    } finally {
+      # Consume BEFORE clearing: anti-double-fire sequence.
+      [System.IO.File]::Delete($p)
+      Write-Log ("SIGNAL-CONSUMED path={0} hold=unchanged" -f $p)
+    }
+    $token = (($raw -split "\r?\n")[0]).Trim()
+    if ($token -cne $script:OvrSignalToken) {
+      Write-Log ("SIGNAL-IGNORED reason=token-mismatch path={0} hold=unchanged" -f $p)
+      return
+    }
+    if (-not $script:SpawnHeld) {
+      Write-Log 'SIGNAL-NOOP reason=hold-not-active hold=false'
+      return
+    }
+    $script:SpawnHeld = $false
+    $script:SpawnHoldLogged = $false
+    Write-Log ("SIGNAL-HOLD-CLEARED path={0} hold=false calibration=UNRESOLVED" -f $p)
+  } catch {
+    Write-Log ("SIGNAL-FAIL reason={0} hold=unchanged unresolved=UNRESOLVED:SIGNAL" -f $_.Exception.Message)
+  }
+}
+# --- SIGNAL-RESET-END ---
+
 function Get-OculusLogDir {
   $cands = @()
   if ($env:LOCALAPPDATA) { $cands += (Join-Path $env:LOCALAPPDATA 'Oculus') }
@@ -383,6 +421,7 @@ $absentPolls = 0
 $seenClient = $false
 while ($true) {
   Start-Sleep -Seconds $PollSeconds
+  Invoke-SpawnHoldSignal # SIGNAL-RESET-CALL (v255)
   $now = [bool](Get-Process -Name $clientName -ErrorAction SilentlyContinue)
   if ($script:SpawnHeld) {
     if ($now -and -not $wasRunning) { Write-CoPresence 'OVR-Quill-start-hold' }
